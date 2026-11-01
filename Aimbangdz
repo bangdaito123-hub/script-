@@ -1,0 +1,1090 @@
+--[[
+    ============================================================
+    DELTA POV ULTIMATE  |  bangdz build
+    Aimbot + ESP + Combat + Rayfield (mobile-first monolith)
+    Loader: loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+    ============================================================
+
+    MOBILE FLOW
+      1. Execute → core loads (aim/esp/combat)
+      2. Rayfield loader canonical → cache vào getgenv
+      3. CreateWindow → force-show (3× toggle)
+      4. Nút ☰ floating góc phải trên → tap mở/đóng menu
+      5. Tab Settings → Debug: Print Info / Force Show / Reinit
+
+    HOTKEYS (nếu có keyboard)
+      RightShift = toggle menu | F = FOV | G = aim | H = melee | J = ammo | K = fire
+--]]
+
+--============================================================
+-- SERVICES
+--============================================================
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS        = game:GetService("UserInputService")
+local Workspace  = game:GetService("Workspace")
+local RepStorage = game:GetService("ReplicatedStorage")
+
+local LP  = Players.LocalPlayer
+local PG  = LP:WaitForChild("PlayerGui")
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+
+--============================================================
+-- PRIOR CLEANUP
+--============================================================
+if type(ENV.DP_MenuCleanup) == "function" then pcall(ENV.DP_MenuCleanup) end
+if type(ENV.DP_Cleanup)      == "function" then pcall(ENV.DP_Cleanup)      end
+pcall(function() RunService:UnbindFromRenderStep("DP_Render") end)
+pcall(function() RunService:UnbindFromRenderStep("DP_Esp")    end)
+
+--============================================================
+-- CONFIG
+--============================================================
+local CFG = ENV.DPConfig or {
+    -- Aimbot
+    AimEnabled     = false,
+    AimFov         = 160,
+    AimSmooth      = 0.30,
+    AimPart        = "Head",
+    AimTeamCheck   = true,
+    AimVisCheck    = true,
+    AimMaxDist     = 2500,
+    AimJitter      = 0.0008,
+    AimAlphaRandom = 0.25,
+
+    -- Visual
+    ShowFov        = true,
+    ShowCrosshair  = true,
+    FovColor       = Color3.fromRGB(255, 190, 50),
+    FovLockedColor = Color3.fromRGB(0, 255, 130),
+    CrossColor     = Color3.fromRGB(255, 255, 255),
+
+    -- ESP
+    EspEnabled     = true,
+    EspBox         = true,
+    EspName        = true,
+    EspDistance    = true,
+    EspHealth      = true,
+    EspTeamCheck   = true,
+    EspVisColor    = true,
+    EspVisVisible  = Color3.fromRGB(0, 255, 130),
+    EspVisOcclude  = Color3.fromRGB(255, 80, 80),
+    EspTextSize    = 14,
+    EspTextFont    = 2,
+    EspBoxThick    = 1,
+    EspMaxDist     = 2500,
+
+    -- Combat
+    NoDelayMelee   = false,
+    MeleeHz        = 25,
+    AutoFire       = false,
+    FireHz         = 18,
+    InfiniteAmmo   = false,
+    AmmoPattern    = "ammo|clip|mag|bullet|ammunition",
+    AmmoPinValue   = 9999,
+    AntiCheatSafe  = true,
+    JitterPct      = 0.25,
+    FireRemotePath = "",
+}
+ENV.DPConfig = CFG
+
+--============================================================
+-- STATE
+--============================================================
+local Running       = true
+local Connections   = {}
+local WatchedPlayers= {}
+local EnemyCache    = {}
+local EnemyDirty    = true
+local LockedPart    = nil
+local ToggledAim    = CFG.AimEnabled
+local ToggledFov    = CFG.ShowFov
+
+local EspMap = setmetatable({}, { __mode = "k" })
+
+local CombatRunning = true
+local CombatConns   = {}
+local AmmoPins      = setmetatable({}, { __mode = "k" })
+local RNG           = Random.new()
+local CurrentTool   = nil
+local ToolConns     = {}
+
+local MenuBtnGui    = nil
+local MenuBtnRef    = nil
+local MenuOpen      = false
+
+--============================================================
+-- DRAWING WRAPPER
+--============================================================
+local HAS_DRAWING = (type(Drawing) == "table" and type(Drawing.new) == "function")
+
+local function NewDrawing(kind)
+    if not HAS_DRAWING then return nil end
+    local ok, obj = pcall(Drawing.new, kind)
+    if not ok or not obj then return nil end
+    pcall(function() obj.Visible = false end)
+    return obj
+end
+
+local function KillDrawing(obj)
+    if obj and type(obj.Remove) == "function" then
+        pcall(function() obj:Remove() end)
+    end
+end
+
+--============================================================
+-- UTIL
+--============================================================
+local function Connect(sig, fn)
+    local c = sig:Connect(fn); table.insert(Connections, c); return c
+end
+local function CConnect(sig, fn)
+    local c = sig:Connect(fn); table.insert(CombatConns, c); return c
+end
+
+local function IsAlive(player)
+    local char = player.Character
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0
+end
+
+local function IsEnemy(player, teamCheck)
+    if player == LP then return false end
+    if teamCheck and LP.Team and player.Team == LP.Team then return false end
+    return true
+end
+
+local function GetAimPart(player)
+    local char = player.Character
+    if not char then return nil end
+    return char:FindFirstChild(CFG.AimPart)
+        or char:FindFirstChild("Head")
+        or char:FindFirstChild("HumanoidRootPart")
+end
+
+local function RebuildEnemyCache()
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and IsEnemy(p, CFG.AimTeamCheck) and IsAlive(p) then
+            table.insert(list, p)
+        end
+    end
+    EnemyCache = list
+    EnemyDirty = false
+end
+
+--============================================================
+-- VISIBILITY
+--============================================================
+local visParams = RaycastParams.new()
+visParams.FilterType  = Enum.RaycastFilterType.Exclude
+visParams.IgnoreWater = true
+
+local function CanSee(part)
+    local cam = Workspace.CurrentCamera
+    if not cam then return false end
+    local filter = { cam }
+    if LP.Character then table.insert(filter, LP.Character) end
+    visParams.FilterDescendantsInstances = filter
+
+    local hit = Workspace:Raycast(
+        cam.CFrame.Position,
+        part.Position - cam.CFrame.Position,
+        visParams
+    )
+    if not hit then return true end
+    return hit.Instance:IsDescendantOf(part.Parent)
+end
+
+--============================================================
+-- TARGET
+--============================================================
+local function GetTarget()
+    local cam = Workspace.CurrentCamera
+    if not cam then return nil end
+    if EnemyDirty then RebuildEnemyCache() end
+
+    local center = cam.ViewportSize / 2
+    local bestPx, bestPart = CFG.AimFov, nil
+
+    for _, player in ipairs(EnemyCache) do
+        if IsAlive(player) then
+            local part = GetAimPart(player)
+            if part then
+                local studs = (part.Position - cam.CFrame.Position).Magnitude
+                if studs <= CFG.AimMaxDist then
+                    local sp, on = cam:WorldToViewportPoint(part.Position)
+                    if on and sp.Z > 0 then
+                        local px = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                        if px < bestPx then
+                            if not CFG.AimVisCheck or CanSee(part) then
+                                bestPx, bestPart = px, part
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestPart
+end
+
+--============================================================
+-- AIM
+--============================================================
+local function AimStep()
+    if not Running then return end
+    if not ToggledAim then LockedPart = nil; return end
+
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local target = GetTarget()
+    if not target then LockedPart = nil; return end
+
+    LockedPart = target
+
+    local desired = CFrame.lookAt(cam.CFrame.Position, target.Position)
+    local curRot  = cam.CFrame - cam.CFrame.Position
+    local desRot  = desired    - desired.Position
+
+    local rnd   = (math.random() * 2 - 1) * CFG.AimAlphaRandom
+    local alpha = math.clamp(CFG.AimSmooth * (1 + rnd), 0.02, 1)
+
+    if CFG.AimJitter > 0 then
+        local jx = (math.random() * 2 - 1) * CFG.AimJitter
+        local jy = (math.random() * 2 - 1) * CFG.AimJitter
+        desRot = desRot * CFrame.Angles(jy, jx, 0)
+    end
+
+    cam.CFrame = CFrame.new(cam.CFrame.Position) * curRot:Lerp(desRot, alpha)
+end
+
+--============================================================
+-- ESP
+--============================================================
+local function CreateEsp(player)
+    if not HAS_DRAWING then return nil end
+    local esp = {
+        BoxTop    = NewDrawing("Line"),
+        BoxBottom = NewDrawing("Line"),
+        BoxLeft   = NewDrawing("Line"),
+        BoxRight  = NewDrawing("Line"),
+        Name      = NewDrawing("Text"),
+        Distance  = NewDrawing("Text"),
+        HealthBG  = NewDrawing("Line"),
+        HealthBar = NewDrawing("Line"),
+    }
+    if esp.Name then
+        esp.Name.Size, esp.Name.Font = CFG.EspTextSize, CFG.EspTextFont
+        esp.Name.Center, esp.Name.Outline = true, true
+    end
+    if esp.Distance then
+        esp.Distance.Size, esp.Distance.Font = CFG.EspTextSize - 2, CFG.EspTextFont
+        esp.Distance.Center, esp.Distance.Outline = true, true
+        esp.Distance.Color = Color3.fromRGB(200, 200, 200)
+    end
+    for _, k in ipairs({ "BoxTop", "BoxBottom", "BoxLeft", "BoxRight" }) do
+        if esp[k] then esp[k].Thickness = CFG.EspBoxThick end
+    end
+    if esp.HealthBG then
+        esp.HealthBG.Thickness = 3
+        esp.HealthBG.Color = Color3.fromRGB(40, 40, 40)
+    end
+    if esp.HealthBar then
+        esp.HealthBar.Thickness = 3
+        esp.HealthBar.Color = Color3.fromRGB(0, 255, 80)
+    end
+    EspMap[player] = esp
+    return esp
+end
+
+local function DestroyEsp(player)
+    local esp = EspMap[player]
+    if not esp then return end
+    for _, obj in pairs(esp) do KillDrawing(obj) end
+    EspMap[player] = nil
+end
+
+local function SetEspVisible(esp, vis)
+    for _, obj in pairs(esp) do
+        if obj then pcall(function() obj.Visible = vis end) end
+    end
+end
+
+local function RenderEsp(player, esp)
+    local cam = Workspace.CurrentCamera
+    if not cam then SetEspVisible(esp, false); return end
+    local char = player.Character
+    if not char then SetEspVisible(esp, false); return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then SetEspVisible(esp, false); return end
+    local head = char:FindFirstChild("Head")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not head or not root then SetEspVisible(esp, false); return end
+
+    local hSp, hOn = cam:WorldToViewportPoint(head.Position + Vector3.new(0, head.Size.Y * 0.5, 0))
+    local fSp, fOn = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 3, 0))
+    if not (hOn and fOn) or hSp.Z <= 0 or fSp.Z <= 0 then
+        SetEspVisible(esp, false); return
+    end
+
+    local topY, bottomY = math.min(hSp.Y, fSp.Y), math.max(hSp.Y, fSp.Y)
+    local boxH = bottomY - topY
+    if boxH < 4 then SetEspVisible(esp, false); return end
+    local boxW = boxH / 2.1
+    local cx = (hSp.X + fSp.X) * 0.5
+    local left, right = cx - boxW * 0.5, cx + boxW * 0.5
+
+    local studs = (root.Position - cam.CFrame.Position).Magnitude
+    if studs > CFG.EspMaxDist then SetEspVisible(esp, false); return end
+
+    local color = CFG.EspVisVisible
+    if CFG.EspVisColor then
+        color = CanSee(head) and CFG.EspVisVisible or CFG.EspVisOcclude
+    end
+
+    if CFG.EspBox then
+        if esp.BoxTop then
+            esp.BoxTop.From = Vector2.new(left, topY)
+            esp.BoxTop.To   = Vector2.new(right, topY)
+            esp.BoxTop.Color, esp.BoxTop.Visible = color, true
+        end
+        if esp.BoxBottom then
+            esp.BoxBottom.From = Vector2.new(left, bottomY)
+            esp.BoxBottom.To   = Vector2.new(right, bottomY)
+            esp.BoxBottom.Color, esp.BoxBottom.Visible = color, true
+        end
+        if esp.BoxLeft then
+            esp.BoxLeft.From = Vector2.new(left, topY)
+            esp.BoxLeft.To   = Vector2.new(left, bottomY)
+            esp.BoxLeft.Color, esp.BoxLeft.Visible = color, true
+        end
+        if esp.BoxRight then
+            esp.BoxRight.From = Vector2.new(right, topY)
+            esp.BoxRight.To   = Vector2.new(right, bottomY)
+            esp.BoxRight.Color, esp.BoxRight.Visible = color, true
+        end
+    else
+        for _, k in ipairs({ "BoxTop", "BoxBottom", "BoxLeft", "BoxRight" }) do
+            if esp[k] then esp[k].Visible = false end
+        end
+    end
+
+    if CFG.EspName and esp.Name then
+        esp.Name.Position = Vector2.new(cx, topY - CFG.EspTextSize - 4)
+        esp.Name.Text = player.Name
+        esp.Name.Color, esp.Name.Visible = color, true
+    elseif esp.Name then
+        esp.Name.Visible = false
+    end
+
+    if CFG.EspDistance and esp.Distance then
+        esp.Distance.Position = Vector2.new(cx, bottomY + 2)
+        esp.Distance.Text = string.format("%d m", math.floor(studs))
+        esp.Distance.Visible = true
+    elseif esp.Distance then
+        esp.Distance.Visible = false
+    end
+
+    if CFG.EspHealth and esp.HealthBG and esp.HealthBar then
+        local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+        local barX = left - 6
+        esp.HealthBG.From = Vector2.new(barX, topY)
+        esp.HealthBG.To   = Vector2.new(barX, bottomY)
+        esp.HealthBG.Visible = true
+        esp.HealthBar.From = Vector2.new(barX, bottomY - boxH * pct)
+        esp.HealthBar.To   = Vector2.new(barX, bottomY)
+        esp.HealthBar.Color = Color3.fromRGB(
+            math.floor(255 * (1 - pct)),
+            math.floor(255 * pct),
+            60
+        )
+        esp.HealthBar.Visible = true
+    else
+        if esp.HealthBG then esp.HealthBG.Visible = false end
+        if esp.HealthBar then esp.HealthBar.Visible = false end
+    end
+end
+
+local function EspStep()
+    if not Running then return end
+    if not CFG.EspEnabled or not HAS_DRAWING then
+        for _, esp in pairs(EspMap) do SetEspVisible(esp, false) end
+        return
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and IsEnemy(p, CFG.EspTeamCheck) and IsAlive(p) then
+            local esp = EspMap[p] or CreateEsp(p)
+            if esp then pcall(RenderEsp, p, esp) end
+        else
+            local esp = EspMap[p]
+            if esp then SetEspVisible(esp, false) end
+        end
+    end
+end
+
+--============================================================
+-- OVERLAY
+--============================================================
+local FovCircle  = NewDrawing("Circle")
+local CrosshairA = NewDrawing("Line")
+local CrosshairB = NewDrawing("Line")
+
+if FovCircle then
+    FovCircle.Thickness = 1
+    FovCircle.NumSides  = 64
+    FovCircle.Filled    = false
+end
+if CrosshairA then CrosshairA.Thickness = 1 end
+if CrosshairB then CrosshairB.Thickness = 1 end
+
+local function UpdateOverlay()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local center = cam.ViewportSize / 2
+
+    if FovCircle then
+        if ToggledFov then
+            FovCircle.Position = center
+            FovCircle.Radius   = CFG.AimFov
+            FovCircle.Color    = LockedPart and CFG.FovLockedColor or CFG.FovColor
+            FovCircle.Visible  = true
+        else
+            FovCircle.Visible = false
+        end
+    end
+    if CrosshairA and CrosshairB then
+        if CFG.ShowCrosshair then
+            local s = 5
+            CrosshairA.From = Vector2.new(center.X - s, center.Y)
+            CrosshairA.To   = Vector2.new(center.X + s, center.Y)
+            CrosshairA.Color, CrosshairA.Visible = CFG.CrossColor, true
+            CrosshairB.From = Vector2.new(center.X, center.Y - s)
+            CrosshairB.To   = Vector2.new(center.X, center.Y + s)
+            CrosshairB.Color, CrosshairB.Visible = CFG.CrossColor, true
+        else
+            CrosshairA.Visible, CrosshairB.Visible = false, false
+        end
+    end
+end
+
+--============================================================
+-- COMBAT — AMMO
+--============================================================
+local function FindAmmoValues(root)
+    local found = {}
+    if not root then return found end
+    local pat = CFG.AmmoPattern:lower()
+    local ok, desc = pcall(function() return root:GetDescendants() end)
+    if not ok or not desc then return found end
+    for _, d in ipairs(desc) do
+        if d:IsA("ValueBase") and d.Name:lower():find(pat) then
+            table.insert(found, d)
+        end
+    end
+    return found
+end
+
+local function PinAmmo(v)
+    if AmmoPins[v] then return end
+    AmmoPins[v] = v.Changed:Connect(function()
+        if not CombatRunning or not CFG.InfiniteAmmo then return end
+        if (v:IsA("IntValue") or v:IsA("NumberValue")) and v.Value < CFG.AmmoPinValue then
+            pcall(function() v.Value = CFG.AmmoPinValue end)
+        end
+    end)
+    pcall(function()
+        if v:IsA("IntValue") or v:IsA("NumberValue") then
+            v.Value = CFG.AmmoPinValue
+        end
+    end)
+end
+
+local function UnpinAll()
+    for v, conn in pairs(AmmoPins) do pcall(function() conn:Disconnect() end) end
+    table.clear(AmmoPins)
+end
+
+local function ClearToolConns()
+    for _, c in ipairs(ToolConns) do pcall(function() c:Disconnect() end) end
+    table.clear(ToolConns)
+end
+
+local function OnToolEquipped(tool)
+    CurrentTool = tool
+    if not CFG.InfiniteAmmo then return end
+    for _, v in ipairs(FindAmmoValues(tool)) do PinAmmo(v) end
+    if LP.Character then
+        for _, v in ipairs(FindAmmoValues(LP.Character)) do PinAmmo(v) end
+    end
+    for _, v in ipairs(FindAmmoValues(LP)) do PinAmmo(v) end
+end
+
+local function WatchCharacter(char)
+    ClearToolConns()
+    table.insert(ToolConns, char.ChildAdded:Connect(function(child)
+        if child:IsA("Tool") then
+            task.wait(0.1)
+            if child.Parent then OnToolEquipped(child) end
+        end
+    end))
+    table.insert(ToolConns, char.ChildRemoved:Connect(function(child)
+        if child:IsA("Tool") and CurrentTool == child then CurrentTool = nil end
+    end))
+    local ex = char:FindFirstChildOfClass("Tool")
+    if ex then OnToolEquipped(ex) end
+end
+
+if LP.Character then WatchCharacter(LP.Character) end
+Connect(LP.CharacterAdded, WatchCharacter)
+
+local function JitterHz(baseHz)
+    if not CFG.AntiCheatSafe then return baseHz end
+    local j = (RNG:NextNumber() * 2 - 1) * CFG.JitterPct
+    return baseHz * (1 + j)
+end
+
+local function FireRemote()
+    local path = CFG.FireRemotePath
+    if path == "" then return end
+    local obj = RepStorage
+    for part in path:gmatch("[^%.]+") do
+        obj = obj and obj:FindFirstChild(part)
+        if not obj then return end
+    end
+    if obj and obj:IsA("RemoteEvent") then
+        local cam = Workspace.CurrentCamera
+        pcall(function() obj:FireServer(cam.CFrame.Position, cam.CFrame.LookVector) end)
+    end
+end
+
+local AccumMelee, AccumFire = 0, 0
+
+CConnect(RunService.RenderStepped, function(dt)
+    if not CombatRunning or not CurrentTool then return end
+    if not CurrentTool.Parent then CurrentTool = nil; return end
+
+    local hasAmmo = #FindAmmoValues(CurrentTool) > 0
+
+    if CFG.NoDelayMelee and not hasAmmo then
+        AccumMelee += dt
+        local interval = 1 / math.max(1, JitterHz(CFG.MeleeHz))
+        while AccumMelee >= interval do
+            AccumMelee -= interval
+            pcall(function() CurrentTool:Activate() end)
+        end
+    else AccumMelee = 0 end
+
+    if CFG.AutoFire and hasAmmo then
+        AccumFire += dt
+        local interval = 1 / math.max(1, JitterHz(CFG.FireHz))
+        while AccumFire >= interval do
+            AccumFire -= interval
+            pcall(function() CurrentTool:Activate() end)
+            FireRemote()
+        end
+    else AccumFire = 0 end
+end)
+
+--============================================================
+-- PLAYER WATCHERS
+--============================================================
+local function WatchPlayer(player)
+    if player == LP or WatchedPlayers[player] then return end
+    WatchedPlayers[player] = true
+    Connect(player.CharacterAdded, function() EnemyDirty = true end)
+    Connect(player.CharacterRemoving, function() DestroyEsp(player) end)
+    Connect(player:GetPropertyChangedSignal("Team"), function() EnemyDirty = true end)
+    if player.Character then CreateEsp(player) end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do WatchPlayer(p) end
+Connect(Players.PlayerAdded, function(p) EnemyDirty = true; WatchPlayer(p) end)
+Connect(Players.PlayerRemoving, function(p)
+    EnemyDirty = true; DestroyEsp(p); WatchedPlayers[p] = nil
+end)
+Connect(LP:GetPropertyChangedSignal("Team"), function() EnemyDirty = true end)
+
+--============================================================
+-- RENDER BINDING
+--============================================================
+RunService:BindToRenderStep("DP_Render", Enum.RenderPriority.Camera.Value + 1, function()
+    if not Running then return end
+    pcall(AimStep)
+    pcall(UpdateOverlay)
+end)
+
+RunService:BindToRenderStep("DP_Esp", Enum.RenderPriority.Character.Value + 1, function()
+    if not Running then return end
+    pcall(EspStep)
+end)
+
+--============================================================
+-- INPUT HANDLERS (keyboard, optional)
+--============================================================
+Connect(UIS.InputBegan, function(input, gp)
+    if gp then return end
+    local kc = input.KeyCode
+    if kc == Enum.KeyCode.F then ToggledFov = not ToggledFov
+    elseif kc == Enum.KeyCode.G then ToggledAim = not ToggledAim
+    elseif kc == Enum.KeyCode.H then CFG.NoDelayMelee = not CFG.NoDelayMelee
+    elseif kc == Enum.KeyCode.J then
+        CFG.InfiniteAmmo = not CFG.InfiniteAmmo
+        if not CFG.InfiniteAmmo then UnpinAll()
+        elseif CurrentTool then OnToolEquipped(CurrentTool) end
+    elseif kc == Enum.KeyCode.K then CFG.AutoFire = not CFG.AutoFire
+    end
+end)
+
+--============================================================
+-- CLEANUP
+--============================================================
+local function Cleanup()
+    if not Running then return end
+    Running = false; CombatRunning = false
+
+    pcall(function() RunService:UnbindFromRenderStep("DP_Render") end)
+    pcall(function() RunService:UnbindFromRenderStep("DP_Esp")    end)
+
+    for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
+    table.clear(Connections)
+    for _, c in ipairs(CombatConns) do pcall(function() c:Disconnect() end) end
+    table.clear(CombatConns)
+
+    UnpinAll(); ClearToolConns(); CurrentTool = nil
+
+    for p in pairs(EspMap) do DestroyEsp(p) end
+    table.clear(WatchedPlayers)
+    table.clear(EnemyCache)
+
+    KillDrawing(FovCircle); KillDrawing(CrosshairA); KillDrawing(CrosshairB)
+
+    if MenuBtnGui then pcall(function() MenuBtnGui:Destroy() end) end
+
+    if type(ENV.DP_MenuCleanup) == "function" then pcall(ENV.DP_MenuCleanup) end
+    if ENV.DP_Cleanup == Cleanup then ENV.DP_Cleanup = nil end
+
+    print("[DELTA POV] Cleaned.")
+end
+
+ENV.DP_Cleanup = Cleanup
+ENV.DP = {
+    Cleanup   = Cleanup,
+    Config    = CFG,
+    ToggleAim = function() ToggledAim = not ToggledAim end,
+    ToggleFov = function() ToggledFov = not ToggledFov end,
+}
+
+print("[DELTA POV] Core loaded")
+
+--============================================================
+-- RAYFIELD LOADER (canonical + cache)
+--============================================================
+local Rayfield = ENV.Rayfield
+
+if type(Rayfield) ~= "table" or type(Rayfield.CreateWindow) ~= "function" then
+    print("[RAYFIELD] Loading from sirius.menu...")
+    local ok, res = pcall(function()
+        return loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+    end)
+    if not ok or type(res) ~= "table" or type(res.CreateWindow) ~= "function" then
+        warn("[RAYFIELD] Load failed:", res)
+        return
+    end
+    Rayfield = res
+    ENV.Rayfield = Rayfield
+    print("[RAYFIELD] Loaded + cached")
+else
+    print("[RAYFIELD] Using cached instance")
+end
+
+--============================================================
+-- CREATE WINDOW
+--============================================================
+local okWin, Window = pcall(function()
+    return Rayfield:CreateWindow({
+        Name = "DELTA POV",
+        Icon = 0,
+        LoadingTitle = "DELTA POV",
+        LoadingSubtitle = "Made by bangdz",
+        ShowText = "DELTA POV",
+        Theme = "DarkBlue",
+        ToggleUIKeybind = "RightShift",
+        DisableRayfieldPrompts = true,
+        DisableBuildWarnings = true,
+        ConfigurationSaving = { Enabled = false },
+        KeySystem = false,
+    })
+end)
+
+if not okWin or not Window then
+    warn("[DELTA POV] CreateWindow failed:", Window)
+    return
+end
+
+print("[DELTA POV] Window created | Toggle:", type(Window.Toggle),
+      "| SetVisible:", type(Window.SetVisible))
+
+--============================================================
+-- FORCE SHOW MENU (Rayfield doesn't auto-show on mobile)
+--============================================================
+local function ForceShowMenu()
+    local did = false
+    if type(Window.SetVisible) == "function" then
+        if pcall(function() Window:SetVisible(true) end) then did = true end
+    end
+    if not did and type(Window.Toggle) == "function" then
+        -- 3× toggle to land in visible state regardless of initial
+        pcall(function() Window:Toggle() end)
+        pcall(function() Window:Toggle() end)
+        pcall(function() Window:Toggle() end)
+        did = true
+    end
+    if not did then
+        for _, gui in ipairs(PG:GetChildren()) do
+            if gui:IsA("ScreenGui")
+                and (gui.Name:find("Rayfield") or gui.Name:find("rayfield")) then
+                gui.Enabled = true
+                did = true
+            end
+        end
+    end
+    MenuOpen = did
+    return did
+end
+
+local function ForceHideMenu()
+    local did = false
+    if type(Window.SetVisible) == "function" then
+        if pcall(function() Window:SetVisible(false) end) then did = true end
+    end
+    if not did and type(Window.Toggle) == "function" then
+        pcall(function() Window:Toggle() end)
+        did = true
+    end
+    if not did then
+        for _, gui in ipairs(PG:GetChildren()) do
+            if gui:IsA("ScreenGui")
+                and (gui.Name:find("Rayfield") or gui.Name:find("rayfield")) then
+                gui.Enabled = false
+                did = true
+            end
+        end
+    end
+    MenuOpen = false
+    return did
+end
+
+local function ToggleMenu()
+    if MenuOpen then ForceHideMenu() else ForceShowMenu() end
+    if MenuBtnRef then MenuBtnRef.Text = MenuOpen and "✕" or "☰" end
+end
+
+--============================================================
+-- FLOATING ☰ BUTTON (mobile)
+--============================================================
+MenuBtnGui = Instance.new("ScreenGui")
+MenuBtnGui.Name = "DP_MenuBtn"
+MenuBtnGui.ResetOnSpawn = false
+MenuBtnGui.IgnoreGuiInset = true
+MenuBtnGui.DisplayOrder = 500
+MenuBtnGui.Parent = PG
+
+local Btn = Instance.new("TextButton")
+Btn.AnchorPoint = Vector2.new(1, 0)
+Btn.Position = UDim2.new(1, -12, 0, 12)
+Btn.Size = UDim2.fromOffset(56, 56)
+Btn.BackgroundColor3 = Color3.fromRGB(255, 190, 50)
+Btn.BackgroundTransparency = 0.1
+Btn.BorderSizePixel = 0
+Btn.Text = "✕"
+Btn.TextColor3 = Color3.fromRGB(20, 24, 32)
+Btn.TextScaled = true
+Btn.Font = Enum.Font.GothamBold
+Btn.AutoButtonColor = false
+Btn.Parent = MenuBtnGui
+
+local c = Instance.new("UICorner")
+c.CornerRadius = UDim.new(1, 0)
+c.Parent = Btn
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(255, 220, 120)
+stroke.Thickness = 2
+stroke.Transparency = 0.3
+stroke.Parent = Btn
+
+MenuBtnRef = Btn
+
+-- Draggable
+local dragging, dragStart, startPos = false, nil, nil
+Btn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = Btn.Position
+    end
+end)
+UIS.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        Btn.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+
+Btn.MouseButton1Click:Connect(ToggleMenu)
+
+-- Auto-show on first load
+task.wait(0.5)
+ForceShowMenu()
+Btn.Text = MenuOpen and "✕" or "☰"
+
+--============================================================
+-- MENU TABS
+--============================================================
+local AimTab    = Window:CreateTab("Aimbot", "crosshair")
+local EspTab    = Window:CreateTab("ESP", "eye")
+local CombatTab = Window:CreateTab("Combat", "sword")
+local VisTab    = Window:CreateTab("Visual", "palette")
+local SetTab    = Window:CreateTab("Settings", "settings")
+
+-- AIMBOT
+AimTab:CreateSection("Master")
+AimTab:CreateToggle({
+    Name = "Aimbot Enabled",
+    CurrentValue = ToggledAim,
+    Flag = "DP_AimOn",
+    Callback = function(v) ToggledAim = v; CFG.AimEnabled = v end,
+})
+AimTab:CreateToggle({
+    Name = "Team Check", CurrentValue = CFG.AimTeamCheck, Flag = "DP_AimTeam",
+    Callback = function(v) CFG.AimTeamCheck = v; EnemyDirty = true end,
+})
+AimTab:CreateToggle({
+    Name = "Visibility Check", CurrentValue = CFG.AimVisCheck, Flag = "DP_AimVis",
+    Callback = function(v) CFG.AimVisCheck = v end,
+})
+
+AimTab:CreateSection("Target")
+AimTab:CreateDropdown({
+    Name = "Aim Part",
+    Options = { "Head", "UpperTorso", "HumanoidRootPart" },
+    CurrentOption = { CFG.AimPart },
+    MultipleOptions = false, Flag = "DP_AimPart",
+    Callback = function(v) CFG.AimPart = type(v) == "table" and v[1] or v end,
+})
+AimTab:CreateSlider({
+    Name = "FOV Radius", Range = { 60, 500 }, Increment = 5, Suffix = " px",
+    CurrentValue = CFG.AimFov, Flag = "DP_AimFov",
+    Callback = function(v) CFG.AimFov = v end,
+})
+AimTab:CreateSlider({
+    Name = "Max Distance", Range = { 200, 5000 }, Increment = 100, Suffix = " studs",
+    CurrentValue = CFG.AimMaxDist, Flag = "DP_AimMaxDist",
+    Callback = function(v) CFG.AimMaxDist = v end,
+})
+
+AimTab:CreateSection("Humanization")
+AimTab:CreateSlider({
+    Name = "Smoothness (mobile ≥ 0.25)", Range = { 0.10, 1.0 }, Increment = 0.01,
+    CurrentValue = CFG.AimSmooth, Flag = "DP_AimSmooth",
+    Callback = function(v) CFG.AimSmooth = v end,
+})
+AimTab:CreateSlider({
+    Name = "Alpha Randomness", Range = { 0, 1 }, Increment = 0.05,
+    CurrentValue = CFG.AimAlphaRandom, Flag = "DP_AimAlphaRnd",
+    Callback = function(v) CFG.AimAlphaRandom = v end,
+})
+AimTab:CreateSlider({
+    Name = "Micro Jitter", Range = { 0, 0.005 }, Increment = 0.0001,
+    CurrentValue = CFG.AimJitter, Flag = "DP_AimJitter",
+    Callback = function(v) CFG.AimJitter = v end,
+})
+
+-- ESP
+EspTab:CreateSection("Elements")
+EspTab:CreateToggle({ Name = "ESP Enabled", CurrentValue = CFG.EspEnabled, Flag = "DP_EspOn",
+    Callback = function(v) CFG.EspEnabled = v end })
+EspTab:CreateToggle({ Name = "Team Check", CurrentValue = CFG.EspTeamCheck, Flag = "DP_EspTeam",
+    Callback = function(v) CFG.EspTeamCheck = v end })
+EspTab:CreateToggle({ Name = "Bounding Box", CurrentValue = CFG.EspBox, Flag = "DP_EspBox",
+    Callback = function(v) CFG.EspBox = v end })
+EspTab:CreateToggle({ Name = "Player Name", CurrentValue = CFG.EspName, Flag = "DP_EspName",
+    Callback = function(v) CFG.EspName = v end })
+EspTab:CreateToggle({ Name = "Distance", CurrentValue = CFG.EspDistance, Flag = "DP_EspDist",
+    Callback = function(v) CFG.EspDistance = v end })
+EspTab:CreateToggle({ Name = "Health Bar", CurrentValue = CFG.EspHealth, Flag = "DP_EspHealth",
+    Callback = function(v) CFG.EspHealth = v end })
+
+EspTab:CreateSection("Style")
+EspTab:CreateToggle({ Name = "Visibility Color Coding", CurrentValue = CFG.EspVisColor, Flag = "DP_EspVisColor",
+    Callback = function(v) CFG.EspVisColor = v end })
+EspTab:CreateSlider({ Name = "Text Size", Range = { 10, 24 }, Increment = 1, Suffix = " px",
+    CurrentValue = CFG.EspTextSize, Flag = "DP_EspTextSize",
+    Callback = function(v) CFG.EspTextSize = v end })
+EspTab:CreateSlider({ Name = "Box Thickness", Range = { 1, 4 }, Increment = 1,
+    CurrentValue = CFG.EspBoxThick, Flag = "DP_EspThick",
+    Callback = function(v) CFG.EspBoxThick = v end })
+EspTab:CreateSlider({ Name = "ESP Max Distance", Range = { 200, 5000 }, Increment = 100, Suffix = " studs",
+    CurrentValue = CFG.EspMaxDist, Flag = "DP_EspMaxDist",
+    Callback = function(v) CFG.EspMaxDist = v end })
+
+-- COMBAT
+CombatTab:CreateSection("Melee")
+CombatTab:CreateToggle({ Name = "No-Delay Melee", CurrentValue = CFG.NoDelayMelee, Flag = "DP_NoDelay",
+    Callback = function(v) CFG.NoDelayMelee = v end })
+CombatTab:CreateSlider({ Name = "Melee Rate", Range = { 5, 60 }, Increment = 5, Suffix = " Hz",
+    CurrentValue = CFG.MeleeHz, Flag = "DP_MeleeHz",
+    Callback = function(v) CFG.MeleeHz = v end })
+
+CombatTab:CreateSection("Firearm")
+CombatTab:CreateToggle({ Name = "Infinite Ammo", CurrentValue = CFG.InfiniteAmmo, Flag = "DP_InfAmmo",
+    Callback = function(v)
+        CFG.InfiniteAmmo = v
+        if not v then UnpinAll()
+        elseif CurrentTool then OnToolEquipped(CurrentTool) end
+    end })
+CombatTab:CreateToggle({ Name = "Auto Fire", CurrentValue = CFG.AutoFire, Flag = "DP_AutoFire",
+    Callback = function(v) CFG.AutoFire = v end })
+CombatTab:CreateSlider({ Name = "Fire Rate", Range = { 5, 60 }, Increment = 5, Suffix = " Hz",
+    CurrentValue = CFG.FireHz, Flag = "DP_FireHz",
+    Callback = function(v) CFG.FireHz = v end })
+CombatTab:CreateInput({ Name = "Ammo Name Pattern", CurrentValue = CFG.AmmoPattern,
+    PlaceholderText = "ammo|clip|mag", RemoveTextAfterFocusLost = false, Flag = "DP_AmmoPat",
+    Callback = function(v) CFG.AmmoPattern = v end })
+CombatTab:CreateSlider({ Name = "Ammo Pin Value", Range = { 1, 9999 }, Increment = 1,
+    CurrentValue = CFG.AmmoPinValue, Flag = "DP_AmmoPin",
+    Callback = function(v) CFG.AmmoPinValue = v end })
+CombatTab:CreateInput({ Name = "Fire Remote Path", CurrentValue = CFG.FireRemotePath,
+    PlaceholderText = "Remotes.Weapon.Fire", RemoveTextAfterFocusLost = false, Flag = "DP_FirePath",
+    Callback = function(v) CFG.FireRemotePath = v end })
+
+CombatTab:CreateSection("Anti-Cheat Safety")
+CombatTab:CreateToggle({ Name = "Rate Jitter", CurrentValue = CFG.AntiCheatSafe, Flag = "DP_Safe",
+    Callback = function(v) CFG.AntiCheatSafe = v end })
+CombatTab:CreateSlider({ Name = "Jitter Percent", Range = { 0, 0.5 }, Increment = 0.01,
+    CurrentValue = CFG.JitterPct, Flag = "DP_Jitter",
+    Callback = function(v) CFG.JitterPct = v end })
+
+CombatTab:CreateSection("Discovery")
+CombatTab:CreateButton({ Name = "Scan Tool for Ammo",
+    Callback = function()
+        if not CurrentTool then
+            pcall(function() Rayfield:Notify({ Title = "COMBAT", Content = "Equip a tool first.", Duration = 3 }) end)
+            return
+        end
+        local found = FindAmmoValues(CurrentTool)
+        if CFG.InfiniteAmmo then for _, v in ipairs(found) do PinAmmo(v) end end
+        pcall(function() Rayfield:Notify({ Title = "COMBAT", Content = string.format("Found %d", #found), Duration = 3 }) end)
+    end })
+CombatTab:CreateButton({ Name = "Dump Tool Structure",
+    Callback = function()
+        if not CurrentTool then return end
+        print("[COMBAT] Tool:", CurrentTool.Name)
+        for _, d in ipairs(CurrentTool:GetDescendants()) do print("  ", d.ClassName, d.Name) end
+    end })
+
+-- VISUAL
+VisTab:CreateSection("Overlay")
+VisTab:CreateToggle({ Name = "Show FOV Circle", CurrentValue = ToggledFov, Flag = "DP_ShowFov",
+    Callback = function(v) ToggledFov = v end })
+VisTab:CreateToggle({ Name = "Show Crosshair", CurrentValue = CFG.ShowCrosshair, Flag = "DP_ShowCross",
+    Callback = function(v) CFG.ShowCrosshair = v end })
+VisTab:CreateColorPicker({ Name = "FOV Color", Color = CFG.FovColor, Flag = "DP_FovColor",
+    Callback = function(x) CFG.FovColor = x end })
+VisTab:CreateColorPicker({ Name = "FOV Locked Color", Color = CFG.FovLockedColor, Flag = "DP_FovLocked",
+    Callback = function(x) CFG.FovLockedColor = x end })
+VisTab:CreateColorPicker({ Name = "ESP Visible Color", Color = CFG.EspVisVisible, Flag = "DP_EspVisOn",
+    Callback = function(x) CFG.EspVisVisible = x end })
+VisTab:CreateColorPicker({ Name = "ESP Occluded Color", Color = CFG.EspVisOcclude, Flag = "DP_EspVisOff",
+    Callback = function(x) CFG.EspVisOcclude = x end })
+
+-- SETTINGS
+SetTab:CreateSection("Info")
+SetTab:CreateParagraph({
+    Title = "DELTA POV MOBILE",
+    Content = "Made by bangdz | Rayfield\n"
+        .. "Tap ☰ góc phải trên để mở/đóng menu\n"
+        .. "☰ kéo được để không che tầm nhìn",
+})
+
+SetTab:CreateSection("Debug")
+SetTab:CreateButton({ Name = "Force Show Menu",
+    Callback = function() ForceShowMenu(); Btn.Text = "✕" end })
+SetTab:CreateButton({ Name = "Force Hide Menu",
+    Callback = function() ForceHideMenu(); Btn.Text = "☰" end })
+SetTab:CreateButton({ Name = "Reinit Rayfield",
+    Callback = function()
+        print("[DEBUG] Reinit Rayfield...")
+        ENV.Rayfield = nil
+        local ok, res = pcall(function()
+            return loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+        end)
+        if ok and type(res) == "table" then
+            ENV.Rayfield = res
+            print("[DEBUG] Rayfield reinitialized OK")
+        else
+            print("[DEBUG] Reinit failed:", res)
+        end
+    end })
+SetTab:CreateButton({ Name = "Print Debug Info",
+    Callback = function()
+        print("=== DELTA POV DEBUG ===")
+        print("Drawing:", type(Drawing))
+        print("Rayfield:", type(ENV.Rayfield))
+        print("Window.Toggle:", type(Window.Toggle))
+        print("Window.SetVisible:", type(Window.SetVisible))
+        print("MenuOpen:", MenuOpen)
+        for _, gui in ipairs(PG:GetChildren()) do
+            if gui:IsA("ScreenGui") then
+                print("  GUI:", gui.Name, "Enabled=", gui.Enabled)
+            end
+        end
+    end })
+
+SetTab:CreateSection("Actions")
+SetTab:CreateButton({ Name = "Reset Defaults", Callback = function()
+    CFG.AimFov = 160
+    CFG.AimSmooth = 0.30
+    CFG.AimAlphaRandom = 0.25
+    CFG.AimJitter = 0.0008
+    CFG.MeleeHz = 25
+    CFG.FireHz = 18
+    CFG.JitterPct = 0.25
+    pcall(function() Rayfield:Notify({
+        Title = "DELTA POV", Content = "Defaults restored.", Duration = 3
+    }) end)
+end })
+SetTab:CreateButton({ Name = "Unload All", Callback = Cleanup })
+
+--============================================================
+-- MENU CLEANUP HOOK
+--============================================================
+ENV.DP_MenuCleanup = function()
+    pcall(function() Rayfield:Destroy() end)
+    if MenuBtnGui then pcall(function() MenuBtnGui:Destroy() end) end
+    ENV.Rayfield = nil
+    ENV.DP_MenuCleanup = nil
+end
+
+pcall(function()
+    Rayfield:Notify({
+        Title = "DELTA POV",
+        Content = "Menu sẵn sàng. Tap ☰ để đóng/mở.",
+        Duration = 4,
+    })
+end)
+
+print("[DELTA POV] Menu mounted | Made by bangdz")
